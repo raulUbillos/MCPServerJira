@@ -166,13 +166,118 @@ class JiraClient:
         
         return str(description)
     
+    async def create_data_quality_ticket(
+        self,
+        project_key: str,
+        title: str,
+        problem: str,
+        queries: Optional[str] = None,
+        assignee: Optional[str] = None,
+        priority: Optional[str] = None,
+        labels: Optional[list[str]] = None,
+        issue_type: str = "Task"
+    ) -> dict[str, Any]:
+        """
+        Create a standardized data quality ticket for reporting system failures
+        
+        Args:
+            project_key: Jira project key (e.g., "PROJ")
+            title: Brief description of the problem
+            problem: Detailed description of the problem
+            queries: SQL queries used to diagnose the issue (optional)
+            assignee: Account ID of the assignee (optional)
+            priority: Priority level (Highest, High, Medium, Low, Lowest) (optional)
+            labels: List of labels to add to the ticket (optional)
+        
+        Returns:
+            Dictionary containing ticket information
+        """
+        # Build structured description in Jira's document format
+        description_content = [
+            {
+                "type": "heading",
+                "attrs": {"level": 2},
+                "content": [{"type": "text", "text": "Problem"}]
+            },
+            {
+                "type": "paragraph",
+                "content": [{"type": "text", "text": problem}]
+            }
+        ]
+        
+        # Add queries section if provided
+        if queries:
+            description_content.extend([
+                {
+                    "type": "heading",
+                    "attrs": {"level": 2},
+                    "content": [{"type": "text", "text": "Queries Used to Diagnose the Issue"}]
+                },
+                {
+                    "type": "codeBlock",
+                    "attrs": {"language": "sql"},
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": queries
+                        }
+                    ]
+                }
+            ])
+        
+        fields = {
+            "project": {"key": project_key},
+            "summary": title,
+            "description": {
+                "type": "doc",
+                "version": 1,
+                "content": description_content
+            },
+            "issuetype": {"name": issue_type}
+        }
+        
+        # Add optional fields
+        if assignee:
+            fields["assignee"] = {"accountId": assignee}
+        
+        if priority:
+            fields["priority"] = {"name": priority}
+        
+        if labels:
+            fields["labels"] = labels if isinstance(labels, list) else [labels]
+        
+        payload = {"fields": fields}
+        url = f"{self.base_url}/rest/api/3/issue"
+        
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                url,
+                json=payload,
+                auth=self.auth,
+                headers={"Content-Type": "application/json"}
+            )
+            response.raise_for_status()
+            result = response.json()
+            
+            # Fetch full ticket details
+            ticket_key = result["key"]
+            ticket_info = await self.get_ticket(ticket_key)
+            
+            return {
+                "ticket_number": ticket_key,
+                "ticket_url": f"{self.base_url}/browse/{ticket_key}",
+                "ticket_info": ticket_info
+            }
+    
     async def create_project(
         self,
         key: str,
         name: str,
         project_type_key: str = "software",
         description: Optional[str] = None,
-        lead_account_id: Optional[str] = None
+        lead_account_id: Optional[str] = None,
+        project_template_key: Optional[str] = None,
+        assignee_type: Optional[str] = None
     ) -> dict[str, Any]:
         """
         Create a Jira project
@@ -182,7 +287,9 @@ class JiraClient:
             name: Project name
             project_type_key: Type of project (software, business, service_desk) - Default: "software"
             description: Project description
-            lead_account_id: Account ID of the project lead
+            lead_account_id: Account ID of the project lead (required)
+            project_template_key: Template key for the project (optional)
+            assignee_type: Default assignee type (e.g., "PROJECT_LEAD") (optional)
         
         Returns:
             Dictionary containing project information
@@ -200,6 +307,12 @@ class JiraClient:
         
         if lead_account_id:
             payload["leadAccountId"] = lead_account_id
+        
+        if project_template_key:
+            payload["projectTemplateKey"] = project_template_key
+        
+        if assignee_type:
+            payload["assigneeType"] = assignee_type
         
         async with httpx.AsyncClient() as client:
             response = await client.post(
@@ -366,10 +479,18 @@ async def list_tools() -> list[Tool]:
                     },
                     "lead_account_id": {
                         "type": "string",
-                        "description": "Account ID of the project lead (optional)"
+                        "description": "Account ID of the project lead (required for project creation)"
+                    },
+                    "project_template_key": {
+                        "type": "string",
+                        "description": "Template key for the project (optional, e.g., 'com.atlassian.jira-core-project-templates:jira-core-simplified-task-tracking')"
+                    },
+                    "assignee_type": {
+                        "type": "string",
+                        "description": "Default assignee type (optional, e.g., 'PROJECT_LEAD')"
                     }
                 },
-                "required": ["key", "name"]
+                "required": ["key", "name", "lead_account_id"]
             }
         ),
         Tool(
@@ -379,6 +500,51 @@ async def list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {},
                 "required": []
+            }
+        ),
+        Tool(
+            name="create_data_quality_ticket",
+            description="Create a standardized data quality ticket for reporting system failures. This is the standard format for reporting data issues identified through database queries (e.g., a store with 0 people).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "project_key": {
+                        "type": "string",
+                        "description": "Jira project key (e.g., 'PROJ')"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Brief description of the problem (used as ticket title)"
+                    },
+                    "problem": {
+                        "type": "string",
+                        "description": "Detailed description of the problem that is being faced"
+                    },
+                    "queries": {
+                        "type": "string",
+                        "description": "SQL queries used to diagnose the issue (optional)"
+                    },
+                    "assignee": {
+                        "type": "string",
+                        "description": "Account ID of the assignee (optional)"
+                    },
+                    "priority": {
+                        "type": "string",
+                        "description": "Priority level (Highest, High, Medium, Low, Lowest) (optional)",
+                        "enum": ["Highest", "High", "Medium", "Low", "Lowest"]
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of labels to add to the ticket (optional)"
+                    },
+                    "issue_type": {
+                        "type": "string",
+                        "description": "Type of issue (Task, Bug, Story, etc.) - Default: 'Task'",
+                        "default": "Task"
+                    }
+                },
+                "required": ["project_key", "title", "problem"]
             }
         )
     ]
@@ -414,6 +580,11 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         elif name == "list_jira_projects":
             projects = await jira_client.list_projects()
             response_text = json.dumps({"projects": projects}, indent=2)
+            return [TextContent(type="text", text=response_text)]
+        
+        elif name == "create_data_quality_ticket":
+            result = await jira_client.create_data_quality_ticket(**arguments)
+            response_text = json.dumps(result, indent=2)
             return [TextContent(type="text", text=response_text)]
         
         else:
